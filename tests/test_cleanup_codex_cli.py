@@ -4,8 +4,10 @@ import fcntl
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,6 +142,7 @@ def test_lsof_parses_mapped_helpers_and_spaces(
     tmp_path: Path, returncode: int
 ) -> None:
     root = tmp_path / "with spaces" / "releases"
+    root.mkdir(parents=True)
     active = root / "0.150.0-aarch64-test"
     result = subprocess.CompletedProcess(
         [], returncode, f"p42\0\nftxt\0n{active}/bin/helper\0\n".encode(), b""
@@ -176,6 +179,29 @@ def test_real_lsof_protects_open_resource(installation: Path) -> None:
     assert stale.exists()
     cleanup.cleanup(installation, apply=True)
     assert not stale.exists()
+
+
+def test_release_with_unix_socket_is_preserved() -> None:
+    if shutil.which("lsof") is None:
+        pytest.skip("lsof not installed")
+    # Keep the temporary address within the platform's Unix socket limit.
+    with tempfile.TemporaryDirectory(prefix="cc-", dir="/tmp") as temporary:
+        standalone = Path(temporary).resolve()
+        latest = release(standalone / "releases", "0.160.0")
+        stale = release(standalone / "releases", "0.150.0")
+        (standalone / "current").symlink_to(latest)
+        address = stale / "socket"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(address))
+            server.listen()
+            assert cleanup.cleanup(standalone, apply=True) == 0
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(address))
+        assert cleanup.cleanup(standalone, apply=True) == 0
+        assert stale.exists()
+        address.unlink()
+        assert cleanup.cleanup(standalone, apply=True) == 0
+        assert not stale.exists()
 
 
 def test_real_lsof_protects_running_binary(installation: Path) -> None:
