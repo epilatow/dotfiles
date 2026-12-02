@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -137,19 +138,73 @@ def test_changed_candidate_is_rejected(installation: Path) -> None:
     assert stale.exists()
 
 
-@pytest.mark.parametrize("returncode", [0, 1])
-def test_lsof_parses_mapped_helpers_and_spaces(
-    tmp_path: Path, returncode: int
-) -> None:
+def test_lsof_matches_file_identities_within_records(tmp_path: Path) -> None:
     root = tmp_path / "with spaces" / "releases"
-    root.mkdir(parents=True)
-    active = root / "0.150.0-aarch64-test"
-    result = subprocess.CompletedProcess(
-        [], returncode, f"p42\0\nftxt\0n{active}/bin/helper\0\n".encode(), b""
-    )
+    active = release(root, "0.150.0")
+    idle = release(root, "0.149.0")
+    helper = active / "bin" / "helper"
+    helper.touch()
+    opened = helper.stat()
+    closed = (idle / "bin" / "codex").stat()
+    stdout = (
+        f"p42\0\nftxt\0D{opened.st_dev:#x}\0i{opened.st_ino}\0\n"
+        f"f3\0D{closed.st_dev:#x}\0\nf4\0i{closed.st_ino}\0\n"
+    ).encode()
     with patch.object(subprocess, "run", autospec=True) as run:
-        run.return_value = result
+        run.return_value = subprocess.CompletedProcess([], 0, stdout, b"")
         assert cleanup.active_releases(root) == {active}
+        run.assert_called_once_with(
+            ["lsof", "-nP", "-F0pfDi"], check=False, capture_output=True
+        )
+
+
+def test_lsof_scan_starts_after_release_walk(installation: Path) -> None:
+    root = installation / "releases"
+    stale = release(root, "0.150.0")
+    original = cleanup.release_file_stats
+    walked: set[Path] = set()
+
+    def inventory(path: Path) -> Iterator[os.stat_result]:
+        yield from original(path)
+        walked.add(path)
+
+    with patch.object(
+        cleanup, "release_file_stats", autospec=True, side_effect=inventory
+    ):
+
+        def inspect(
+            *_args: object, **_kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            assert walked == set(root.iterdir())
+            identity = (stale / "bin" / "codex").stat()
+            stdout = (
+                f"p42\0\nftxt\0D{identity.st_dev:#x}\0i{identity.st_ino}\0\n"
+            ).encode()
+            return subprocess.CompletedProcess([], 0, stdout, b"")
+
+        with patch.object(
+            subprocess, "run", autospec=True, side_effect=inspect
+        ):
+            assert cleanup.active_releases(root) == {stale}
+
+
+@pytest.mark.parametrize("stdout", [b"", b"p42\0\n"])
+def test_unsuccessful_lsof_prevents_deletion(
+    installation: Path, stdout: bytes
+) -> None:
+    stale = release(installation / "releases", "0.150.0")
+    failure = subprocess.CompletedProcess([], 1, stdout, b"")
+    with (
+        (stale / "bin" / "codex").open("rb"),
+        patch.object(subprocess, "run", autospec=True, return_value=failure),
+    ):
+        assert (
+            cleanup.main(
+                ["--codex-home", str(installation.parents[1]), "--apply"]
+            )
+            == 1
+        )
+    assert stale.exists()
 
 
 @pytest.mark.parametrize(
@@ -202,6 +257,32 @@ def test_release_with_unix_socket_is_preserved() -> None:
         address.unlink()
         assert cleanup.cleanup(standalone, apply=True) == 0
         assert not stale.exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "argument"),
+    [("CodexHome", "codexhome"), ("codex\nhome", "codex\nhome")],
+)
+def test_real_lsof_protects_open_release_under_alternate_path(
+    tmp_path: Path, name: str, argument: str
+) -> None:
+    if shutil.which("lsof") is None:
+        pytest.skip("lsof not installed")
+    standalone = tmp_path / name / "packages" / "standalone"
+    root = standalone / "releases"
+    latest = release(root, "0.160.0")
+    stale = release(root, "0.150.0")
+    (standalone / "current").symlink_to(latest)
+    requested = tmp_path / argument
+    if not requested.is_dir():
+        pytest.skip("case-insensitive filesystem required")
+
+    args = ["--codex-home", str(requested), "--apply"]
+    with (stale / "bin" / "codex").open("rb"):
+        assert cleanup.main(args) == 0
+        assert stale.exists()
+    assert cleanup.main(args) == 0
+    assert not stale.exists()
 
 
 def test_real_lsof_protects_running_binary(installation: Path) -> None:

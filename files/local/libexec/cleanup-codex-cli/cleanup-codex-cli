@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 RELEASE_NAME = re.compile(r"(\d+)\.(\d+)\.(\d+)-([a-z0-9_-]+)")
+type FileIdentity = tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,16 @@ def protected_releases(standalone: Path, releases: list[Release]) -> set[Path]:
     if not current.is_symlink():
         raise RuntimeError(f"Expected current symlink: {current}")
     target = current.resolve(strict=True)
-    if target not in {release.path for release in releases}:
+    info = target.stat()
+    current_release = next(
+        (
+            release.path
+            for release in releases
+            if (release.device, release.inode) == (info.st_dev, info.st_ino)
+        ),
+        None,
+    )
+    if current_release is None:
         raise RuntimeError(
             f"Current release is outside the inventory: {target}"
         )
@@ -76,7 +86,7 @@ def protected_releases(standalone: Path, releases: list[Release]) -> set[Path]:
         previous = newest.get(release.target)
         if previous is None or release.version > previous.version:
             newest[release.target] = release
-    return {target, *(release.path for release in newest.values())}
+    return {current_release, *(release.path for release in newest.values())}
 
 
 def release_file_stats(path: Path) -> Iterator[os.stat_result]:
@@ -92,46 +102,66 @@ def release_file_stats(path: Path) -> Iterator[os.stat_result]:
             continue
 
 
-def active_releases(root: Path) -> set[Path]:
-    """Inspect open files, including mapped executables and helper binaries.
+def open_file_identities(output: bytes) -> set[FileIdentity]:
+    if output and not output.endswith(b"\0\n"):
+        raise RuntimeError("Unexpected lsof output; refusing cleanup")
+    identities: set[FileIdentity] = set()
+    for record in output.split(b"\0\n"):
+        if not record:
+            continue
+        header, *fields = record.split(b"\0")
+        if header.startswith(b"p") and header[1:].isdigit() and not fields:
+            continue
+        if not header.startswith(b"f") or len(header) == 1:
+            raise RuntimeError("Unexpected lsof output; refusing cleanup")
+        device = inode = None
+        for field in fields:
+            if field.startswith(b"D0x"):
+                try:
+                    device = int(field[1:], 16)
+                except ValueError:
+                    raise RuntimeError(
+                        "Unexpected lsof device number; refusing cleanup"
+                    ) from None
+            elif field.startswith(b"i") and field[1:].isdigit():
+                inode = int(field[1:])
+            else:
+                raise RuntimeError("Unexpected lsof output; refusing cleanup")
+        if device is not None and inode is not None:
+            identities.add((device, inode))
+    return identities
 
-    lsof can exit 1 even with matching records on macOS. Accept that status
-    only without diagnostics; warnings or unexpected output fail closed.
-    NUL fields preserve filenames containing whitespace and newlines.
-    """
-    # A Unix socket can be live without a filesystem identity in lsof.
-    active = {
-        path
-        for path in root.iterdir()
-        if any(
-            stat.S_ISSOCK(info.st_mode) for info in release_file_stats(path)
-        )
-    }
+
+def active_releases(root: Path) -> set[Path]:
+    """Find releases with open files or Unix socket entries."""
+    active: set[Path] = set()
+    release_files: dict[Path, set[FileIdentity]] = {}
+    for path in root.iterdir():
+        identities: set[FileIdentity] = set()
+        for info in release_file_stats(path):
+            # A Unix socket can be live without a filesystem identity in lsof.
+            if stat.S_ISSOCK(info.st_mode):
+                active.add(path)
+                break
+            identities.add((info.st_dev, info.st_ino))
+        else:
+            release_files[path] = identities
+
+    # Selecting release paths in lsof can fail when some files are idle.
     result = subprocess.run(
-        ["lsof", "-nP", "-F0pn", "+D", str(root)],
+        ["lsof", "-nP", "-F0pfDi"],
         check=False,
         capture_output=True,
     )
-    if result.returncode not in (0, 1) or result.stderr:
+    if result.returncode or result.stderr:
         detail = os.fsdecode(result.stderr).strip()
         raise RuntimeError(f"Cannot inspect active releases: {detail}")
-    for field in result.stdout.split(b"\0"):
-        field = field.removeprefix(b"\n")
-        if not field:
-            continue
-        if field.startswith(b"p") and field[1:].isdigit():
-            continue
-        if field.startswith(b"f") and len(field) > 1:
-            continue
-        if not field.startswith(b"n"):
-            raise RuntimeError("Unexpected lsof output; refusing cleanup")
-        path = Path(os.fsdecode(field[1:]))
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            raise RuntimeError(f"Unexpected lsof path: {path}") from None
-        if relative.parts:
-            active.add(root / relative.parts[0])
+    opened = open_file_identities(result.stdout)
+    active.update(
+        path
+        for path, identities in release_files.items()
+        if not opened.isdisjoint(identities)
+    )
     return active
 
 
