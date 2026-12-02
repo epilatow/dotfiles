@@ -144,10 +144,12 @@ def active_paths(root: Path) -> set[Path]:
         check=False,
         timeout=30,
     )
-    if result.returncode not in (0, 1) or result.stderr:
-        raise RuntimeError(
-            f"Cannot inspect cache activity: {os.fsdecode(result.stderr)}"
-        )
+    if result.returncode:
+        failure = f"lsof exited with status {result.returncode}"
+        detail = os.fsdecode(result.stderr).strip()
+        if detail:
+            failure = f"{failure}: {detail}"
+        raise RuntimeError(f"Cannot inspect cache activity: {failure}")
     canonical = root.resolve()
     active: set[Path] = set()
     for field in result.stdout.split(b"\0"):

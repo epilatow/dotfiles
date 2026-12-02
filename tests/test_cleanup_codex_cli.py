@@ -138,7 +138,10 @@ def test_changed_candidate_is_rejected(installation: Path) -> None:
     assert stale.exists()
 
 
-def test_lsof_matches_file_identities_within_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stderr", [b"", b"WARNING: unrelated mount\n"])
+def test_lsof_matches_file_identities_within_records(
+    tmp_path: Path, stderr: bytes
+) -> None:
     root = tmp_path / "with spaces" / "releases"
     active = release(root, "0.150.0")
     idle = release(root, "0.149.0")
@@ -151,7 +154,7 @@ def test_lsof_matches_file_identities_within_records(tmp_path: Path) -> None:
         f"f3\0D{closed.st_dev:#x}\0\nf4\0i{closed.st_ino}\0\n"
     ).encode()
     with patch.object(subprocess, "run", autospec=True) as run:
-        run.return_value = subprocess.CompletedProcess([], 0, stdout, b"")
+        run.return_value = subprocess.CompletedProcess([], 0, stdout, stderr)
         assert cleanup.active_releases(root) == {active}
         run.assert_called_once_with(
             ["lsof", "-nP", "-F0pfDi"], check=False, capture_output=True
@@ -190,7 +193,7 @@ def test_lsof_scan_starts_after_release_walk(installation: Path) -> None:
 
 @pytest.mark.parametrize("stdout", [b"", b"p42\0\n"])
 def test_unsuccessful_lsof_prevents_deletion(
-    installation: Path, stdout: bytes
+    installation: Path, stdout: bytes, capsys: pytest.CaptureFixture[str]
 ) -> None:
     stale = release(installation / "releases", "0.150.0")
     failure = subprocess.CompletedProcess([], 1, stdout, b"")
@@ -205,20 +208,24 @@ def test_unsuccessful_lsof_prevents_deletion(
             == 1
         )
     assert stale.exists()
+    assert "lsof exited with status 1" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
-    ("returncode", "stdout", "stderr"),
-    [(2, b"", b""), (1, b"", b"warning"), (0, b"garbage", b"")],
+    ("returncode", "stdout", "stderr", "message"),
+    [
+        (2, b"", b"stderr detail", "lsof exited with status 2: stderr detail"),
+        (0, b"garbage", b"", "Unexpected lsof output"),
+    ],
 )
 def test_unreliable_lsof_output_is_rejected(
-    tmp_path: Path, returncode: int, stdout: bytes, stderr: bytes
+    tmp_path: Path, returncode: int, stdout: bytes, stderr: bytes, message: str
 ) -> None:
     with patch.object(subprocess, "run", autospec=True) as run:
         run.return_value = subprocess.CompletedProcess(
             [], returncode, stdout, stderr
         )
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match=message):
             cleanup.active_releases(tmp_path)
 
 

@@ -153,9 +153,12 @@ def active_releases(root: Path) -> set[Path]:
         check=False,
         capture_output=True,
     )
-    if result.returncode or result.stderr:
+    if result.returncode:
+        failure = f"lsof exited with status {result.returncode}"
         detail = os.fsdecode(result.stderr).strip()
-        raise RuntimeError(f"Cannot inspect active releases: {detail}")
+        if detail:
+            failure = f"{failure}: {detail}"
+        raise RuntimeError(f"Cannot inspect active releases: {failure}")
     opened = open_file_identities(result.stdout)
     active.update(
         path

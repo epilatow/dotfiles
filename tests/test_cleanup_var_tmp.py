@@ -242,30 +242,40 @@ def test_failed_cleanup_releases_its_pytest_claim(tmp_path: Path) -> None:
     assert run.exists() and not (run / ".lock").exists()
 
 
-@pytest.mark.parametrize("returncode", [0, 1])
+@pytest.mark.parametrize("stderr", [b"", b"WARNING: unrelated mount\n"])
 def test_activity_snapshot_parses_mapped_files_and_spaces(
-    tmp_path: Path, returncode: int
+    tmp_path: Path, stderr: bytes
 ) -> None:
     path = tmp_path / "with spaces"
     result = subprocess.CompletedProcess(
-        [], returncode, f"p42\0\nftxt\0n{path}\0\n".encode(), b""
+        [], 0, f"p42\0\nftxt\0n{path}\0\n".encode(), stderr
     )
     with patch.object(subprocess, "run", autospec=True, return_value=result):
         assert cleanup.active_paths(tmp_path) == {path.resolve()}
 
 
 @pytest.mark.parametrize(
-    ("returncode", "stdout", "stderr"),
-    [(2, b"", b""), (1, b"", b"warning"), (0, b"garbage", b"")],
+    ("returncode", "stdout", "stderr", "message"),
+    [
+        (1, b"p42\0\n", b"", "lsof exited with status 1"),
+        (2, b"", b"stderr detail", "lsof exited with status 2: stderr detail"),
+        (0, b"garbage", b"", "Unexpected lsof output"),
+    ],
 )
 def test_unreliable_activity_check_prevents_cleanup(
-    tmp_path: Path, returncode: int, stdout: bytes, stderr: bytes
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    returncode: int,
+    stdout: bytes,
+    stderr: bytes,
+    message: str,
 ) -> None:
     node = node_file(tmp_path)
     result = subprocess.CompletedProcess([], returncode, stdout, stderr)
     with patch.object(subprocess, "run", autospec=True, return_value=result):
         assert cleanup.main(["--tmpdir", str(tmp_path), "--apply"]) == 1
     assert node.exists()
+    assert message in capsys.readouterr().err
 
 
 def test_real_open_cache_is_preserved_until_closed(tmp_path: Path) -> None:
