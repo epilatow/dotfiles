@@ -401,10 +401,14 @@ def test_aaa_unknown_state_name_is_reported() -> None:
 def test_aaa_parses_every_mapped_state() -> None:
     """The happy path, at the full width the caller requires."""
     rows = "".join(_aaa_row(name, "3.50") for name in sorted(gpb.STATE_CODE))
-    with patch.object(
-        gpb, "_http_text", autospec=True, return_value=_aaa_page(rows)
-    ):
+    with patch("urllib.request.urlopen", autospec=True) as urlopen:
+        response = urlopen.return_value.__enter__.return_value
+        response.headers = {}
+        response.read.return_value = _aaa_page(rows).encode()
         retail = gpb.fetch_aaa_retail(AAA_TODAY)
+        request = urlopen.call_args.args[0]
+        assert request.full_url == gpb.AAA_URL
+        assert request.get_header("User-agent") == gpb.USER_AGENT
     assert len(retail) == 51
     assert retail["CA"] == 3.50
 
@@ -1136,10 +1140,14 @@ def test_tax_fetch_downloads_then_selects(tmp_path: Path) -> None:
         {"January 2026": _flat_rates(0.5350), "July 2026": _flat_rates(0.645)},
         federal=0.184,
     )
-    with patch.object(
-        gpb, "_http_bytes", autospec=True, return_value=book.read_bytes()
-    ):
+    with patch("urllib.request.urlopen", autospec=True) as urlopen:
+        response = urlopen.return_value.__enter__.return_value
+        response.headers = {}
+        response.read.return_value = book.read_bytes()
         got = gpb.fetch_tax_period_for_target_date(date(2026, 9, 17), tmp_path)
+        request = urlopen.call_args.args[0]
+        assert request.full_url == gpb.EIA_FUELTAXES_URL
+        assert not request.has_header("User-agent")
     assert got.period == date(2026, 7, 1)
     assert got.per_state["CA"] == 0.645
     assert got.federal == 0.184
@@ -2225,31 +2233,23 @@ def test_api_key_is_stripped_of_surrounding_whitespace(
 def test_api_key_never_reaches_the_url(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The URL reaches the retry log and the error text; the key must not.
-
-    This drives the real transport helper rather than the layer above
-    it, because that layer is exactly where a query-string key would
-    leak -- mocking it would make this test green against code that
-    leaks.
-    """
-    seen: list[tuple[str, dict[str, str] | None]] = []
-
-    def _fail(url: str, headers: dict[str, str] | None = None) -> bytes:
-        seen.append((url, headers))
-        raise TimeoutError("timed out")
-
+    """The URL reaches the retry log and the error text; the key must not."""
     with (
-        patch.object(
-            gpb, "_http_bytes_once", autospec=True, side_effect=_fail
-        ),
+        patch(
+            "urllib.request.urlopen",
+            autospec=True,
+            side_effect=TimeoutError("timed out"),
+        ) as urlopen,
         caplog.at_level("WARNING"),
         pytest.raises(gpb.FetchError) as caught,
     ):
         gpb.load_spot_series("EER_TEST", "SECRETKEYVALUE")
-    assert seen, "the transport helper was never reached"
-    for url, headers in seen:
-        assert "SECRETKEYVALUE" not in url
-        assert (headers or {})["X-Api-Key"] == "SECRETKEYVALUE"
+    assert urlopen.call_args_list, "the request never reached the transport"
+    for attempt in urlopen.call_args_list:
+        request = attempt.args[0]
+        assert "SECRETKEYVALUE" not in request.full_url
+        assert request.get_header("X-api-key") == "SECRETKEYVALUE"
+        assert not request.has_header("User-agent")
     assert "SECRETKEYVALUE" not in str(caught.value)
     assert "SECRETKEYVALUE" not in caplog.text
 
